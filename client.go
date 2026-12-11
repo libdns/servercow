@@ -8,10 +8,35 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
 const baseAPIURL = "https://api.servercow.de/dns/v1/domains"
+
+// apiError is returned for non-2xx responses. The Servercow API reports the
+// reason as {"error":"..."} in the body; Message carries that text when present.
+type apiError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("servercow: HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+// newAPIError builds an apiError from a response body.
+func newAPIError(status int, body []byte) *apiError {
+	msg := strings.TrimSpace(string(body))
+	var m message
+	if err := json.Unmarshal(body, &m); err == nil && m.ErrorMsg != "" {
+		msg = m.ErrorMsg
+	}
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	return &apiError{StatusCode: status, Message: msg}
+}
 
 // client is an HTTP client for the Servercow DNS API.
 type client struct {
@@ -47,13 +72,12 @@ func (c *client) getRecords(ctx context.Context, zone string) ([]record, error) 
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("servercow: unexpected status %d", resp.StatusCode)
-	}
-
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("servercow: read response: %w", err)
+	}
+	if resp.StatusCode/100 != 2 {
+		return nil, newAPIError(resp.StatusCode, body)
 	}
 
 	var records []record
@@ -80,13 +104,12 @@ func (c *client) createUpdateRecord(ctx context.Context, zone string, r record) 
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("servercow: unexpected status %d", resp.StatusCode)
-	}
-
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("servercow: read response: %w", err)
+	}
+	if resp.StatusCode/100 != 2 {
+		return newAPIError(resp.StatusCode, body)
 	}
 
 	var msg message
@@ -103,11 +126,9 @@ func (c *client) createUpdateRecord(ctx context.Context, zone string, r record) 
 // deleteRecord removes the DNS record for a given (name, type) pair.
 func (c *client) deleteRecord(ctx context.Context, zone string, r record) error {
 	endpoint := c.baseURL.JoinPath(zone)
-	// Only name and type are required for DELETE
-	payload := struct {
-		Name string `json:"name"`
-		Type string `json:"type"`
-	}{Name: r.Name, Type: r.Type}
+	// Name and type are required; content is optional and, when present, only
+	// removes the matching values instead of the whole record set.
+	payload := record{Name: r.Name, Type: r.Type, Content: r.Content}
 	req, err := newJSONRequest(ctx, http.MethodDelete, endpoint.String(), payload)
 	if err != nil {
 		return fmt.Errorf("servercow: build request: %w", err)
@@ -120,13 +141,12 @@ func (c *client) deleteRecord(ctx context.Context, zone string, r record) error 
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("servercow: unexpected status %d", resp.StatusCode)
-	}
-
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("servercow: read response: %w", err)
+	}
+	if resp.StatusCode/100 != 2 {
+		return newAPIError(resp.StatusCode, body)
 	}
 
 	var msg message

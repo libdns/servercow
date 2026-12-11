@@ -69,33 +69,15 @@ func TestContainsValue(t *testing.T) {
 	}
 }
 
-func TestRemoveValue(t *testing.T) {
-	v := value{"a", "b", "c"}
-	result := removeValue(v, "b")
-	if len(result) != 2 || result[0] != "a" || result[1] != "c" {
-		t.Errorf("removeValue result = %v, want [a c]", result)
+func TestSingleValueTypes(t *testing.T) {
+	// CNAME is the only type limited to one value per (name, type) pair
+	if !singleValueTypes["CNAME"] {
+		t.Error("singleValueTypes[CNAME] = false, want true")
 	}
-}
-
-func TestRemoveValue_NotPresent(t *testing.T) {
-	v := value{"a", "b"}
-	result := removeValue(v, "z")
-	if len(result) != 2 {
-		t.Errorf("removeValue (not present) changed slice: %v", result)
-	}
-}
-
-func TestMultiValueTypes(t *testing.T) {
-	// exactly the types that accept a JSON array of content values
-	for _, typ := range []string{"TXT", "CAA", "TLSA", "HTTPS", "SVCB"} {
-		if !multiValueTypes[typ] {
-			t.Errorf("multiValueTypes[%q] = false, want true", typ)
-		}
-	}
-	// all other supported types are single-value
-	for _, typ := range []string{"A", "AAAA", "CNAME", "MX", "SRV", "SSHFP", "SMIMEA"} {
-		if multiValueTypes[typ] {
-			t.Errorf("multiValueTypes[%q] = true, want false", typ)
+	// every other supported type accepts an array of content values
+	for _, typ := range []string{"A", "AAAA", "TXT", "MX", "CAA", "TLSA", "SRV", "SSHFP", "SMIMEA", "HTTPS", "SVCB"} {
+		if singleValueTypes[typ] {
+			t.Errorf("singleValueTypes[%q] = true, want false", typ)
 		}
 	}
 }
@@ -120,7 +102,7 @@ func TestToLibdnsRecords_HTTPSMultiValue(t *testing.T) {
 	}
 }
 
-func TestToLibdnsRecords_NewSingleValueTypes(t *testing.T) {
+func TestToLibdnsRecords_NewTypes(t *testing.T) {
 	cases := []record{
 		{Name: "host", Type: "SSHFP", TTL: 120, Content: value{"2 1 abcdef"}},
 		{Name: "host", Type: "SMIMEA", TTL: 120, Content: value{"3 1 1 abcdef"}},
@@ -141,39 +123,35 @@ func TestToLibdnsRecords_NewSingleValueTypes(t *testing.T) {
 	}
 }
 
-func TestSetRecords_RejectsMultipleValuesForSingleValueType(t *testing.T) {
+func TestSetRecords_RejectsMultipleCNAMEValues(t *testing.T) {
 	p := &Provider{Username: "dummy", Password: "dummy"}
-	for _, typ := range []string{"A", "AAAA", "CNAME", "MX", "SRV", "SSHFP", "SMIMEA"} {
-		t.Run(typ, func(t *testing.T) {
-			recs := []libdns.Record{
-				libdns.RR{Name: "host", Type: typ, TTL: 120 * time.Second, Data: "value-1"},
-				libdns.RR{Name: "host", Type: typ, TTL: 120 * time.Second, Data: "value-2"},
-			}
-			// The check must run before any API request, so no network access
-			// (and no valid credentials) is needed here.
-			_, err := p.SetRecords(context.Background(), "example.com.", recs)
-			if err == nil {
-				t.Fatal("expected an error, got nil")
-			}
-			if !strings.Contains(err.Error(), "supports only one value per name and type") {
-				t.Errorf("unexpected error: %v", err)
-			}
-			if !strings.Contains(err.Error(), typ) {
-				t.Errorf("error does not mention record type %s: %v", typ, err)
-			}
-		})
+	recs := []libdns.Record{
+		libdns.RR{Name: "host", Type: "CNAME", TTL: 120 * time.Second, Data: "a.example.net."},
+		libdns.RR{Name: "host", Type: "CNAME", TTL: 120 * time.Second, Data: "b.example.net."},
+	}
+	// The check must run before any API request, so no network access
+	// (and no valid credentials) is needed here.
+	_, err := p.SetRecords(context.Background(), "example.com.", recs)
+	if err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	if !strings.Contains(err.Error(), "supports only one value per name and type") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "CNAME") {
+		t.Errorf("error does not mention CNAME: %v", err)
 	}
 }
 
-func TestAppendRecords_RejectsMultipleValuesForSingleValueType(t *testing.T) {
+func TestAppendRecords_RejectsMultipleCNAMEValues(t *testing.T) {
 	p := &Provider{Username: "dummy", Password: "dummy"}
 	recs := []libdns.Record{
-		libdns.RR{Name: "host", Type: "SSHFP", TTL: 120 * time.Second, Data: "value-1"},
-		libdns.RR{Name: "host", Type: "SSHFP", TTL: 120 * time.Second, Data: "value-2"},
+		libdns.RR{Name: "host", Type: "CNAME", TTL: 120 * time.Second, Data: "a.example.net."},
+		libdns.RR{Name: "host", Type: "CNAME", TTL: 120 * time.Second, Data: "b.example.net."},
 	}
 	// As with SetRecords, the check runs before the initial GET.
 	_, err := p.AppendRecords(context.Background(), "example.com.", recs)
-	if err == nil || !strings.Contains(err.Error(), "AppendRecords SSHFP host: type supports only one value") {
+	if err == nil || !strings.Contains(err.Error(), "AppendRecords CNAME host: type supports only one value") {
 		t.Fatalf("expected AppendRecords duplicate error, got %v", err)
 	}
 }
@@ -187,14 +165,15 @@ func TestCheckSingleValueDuplicates(t *testing.T) {
 		recs    []libdns.Record
 		wantErr bool
 	}{
-		{"multi-value type", []libdns.Record{rr("host", "TXT", "a"), rr("host", "TXT", "b")}, false},
-		{"multi-value type lower-case", []libdns.Record{rr("host", "txt", "a"), rr("HOST", "txt", "b")}, false},
-		{"single-value duplicate", []libdns.Record{rr("host", "SSHFP", "a"), rr("host", "SSHFP", "b")}, true},
-		{"single-value duplicate mixed case", []libdns.Record{rr("host", "sshfp", "a"), rr("HOST", "SSHFP", "b")}, true},
-		{"single-value different names", []libdns.Record{rr("host", "SSHFP", "a"), rr("other", "SSHFP", "b")}, false},
-		{"single-value different types", []libdns.Record{rr("host", "SSHFP", "a"), rr("host", "SMIMEA", "b")}, false},
-		{"apex spellings", []libdns.Record{rr("@", "MX", "a"), rr("", "MX", "b")}, true},
-		{"absolute apex and @", []libdns.Record{rr("example.com.", "MX", "a"), rr("@", "MX", "b")}, true},
+		{"A duplicates", []libdns.Record{rr("host", "A", "192.0.2.1"), rr("host", "A", "192.0.2.2")}, false},
+		{"MX duplicates", []libdns.Record{rr("host", "MX", "10 mx1.example.net."), rr("host", "MX", "20 mx2.example.net.")}, false},
+		{"SRV duplicates", []libdns.Record{rr("_sip._tcp", "SRV", "10 60 1 a.example.net."), rr("_sip._tcp", "SRV", "20 60 1 b.example.net.")}, false},
+		{"TXT lower-case", []libdns.Record{rr("host", "txt", "a"), rr("HOST", "txt", "b")}, false},
+		{"CNAME duplicate", []libdns.Record{rr("host", "CNAME", "a.example.net."), rr("host", "CNAME", "b.example.net.")}, true},
+		{"CNAME duplicate mixed case", []libdns.Record{rr("host", "cname", "a.example.net."), rr("HOST", "CNAME", "b.example.net.")}, true},
+		{"CNAME different names", []libdns.Record{rr("host", "CNAME", "a.example.net."), rr("other", "CNAME", "b.example.net.")}, false},
+		{"apex CNAME spellings", []libdns.Record{rr("@", "CNAME", "a.example.net."), rr("", "CNAME", "b.example.net.")}, true},
+		{"absolute apex CNAME", []libdns.Record{rr("example.com.", "CNAME", "a.example.net."), rr("@", "CNAME", "b.example.net.")}, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -275,15 +254,49 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		kept := f.records[:0]
-		for _, existing := range f.records {
-			if strings.EqualFold(existing.Name, rec.Name) && strings.EqualFold(existing.Type, rec.Type) {
+		if len(rec.Content) == 0 {
+			kept := f.records[:0]
+			for _, existing := range f.records {
+				if strings.EqualFold(existing.Name, rec.Name) && strings.EqualFold(existing.Type, rec.Type) {
+					continue
+				}
+				kept = append(kept, existing)
+			}
+			f.records = kept
+			_, _ = w.Write([]byte(`{"message":"ok"}`))
+			return
+		}
+		for i := range f.records {
+			existing := &f.records[i]
+			if !strings.EqualFold(existing.Name, rec.Name) || !strings.EqualFold(existing.Type, rec.Type) {
 				continue
 			}
-			kept = append(kept, existing)
+			remaining := append(value(nil), existing.Content...)
+			for _, want := range rec.Content {
+				idx := -1
+				for j, have := range remaining {
+					if have == want {
+						idx = j
+						break
+					}
+				}
+				if idx < 0 {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":"value not found"}`))
+					return
+				}
+				remaining = append(remaining[:idx], remaining[idx+1:]...)
+			}
+			if len(remaining) == 0 {
+				f.records = append(f.records[:i], f.records[i+1:]...)
+			} else {
+				existing.Content = remaining
+			}
+			_, _ = w.Write([]byte(`{"message":"ok"}`))
+			return
 		}
-		f.records = kept
-		_, _ = w.Write([]byte(`{"message":"ok"}`))
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"value not found"}`))
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -371,8 +384,8 @@ func TestAppendRecords_MixedBatchRejectedAtomically(t *testing.T) {
 	p, f := newFakeProvider(t)
 	recs := []libdns.Record{
 		libdns.RR{Name: "host", Type: "TXT", TTL: 120 * time.Second, Data: "a"},
-		libdns.RR{Name: "host", Type: "SSHFP", TTL: 120 * time.Second, Data: "one"},
-		libdns.RR{Name: "host", Type: "SSHFP", TTL: 120 * time.Second, Data: "two"},
+		libdns.RR{Name: "host", Type: "CNAME", TTL: 120 * time.Second, Data: "one.example.net."},
+		libdns.RR{Name: "host", Type: "CNAME", TTL: 120 * time.Second, Data: "two.example.net."},
 	}
 	_, err := p.AppendRecords(context.Background(), "example.com.", recs)
 	if err == nil || !strings.Contains(err.Error(), "supports only one value per name and type") {
@@ -380,6 +393,117 @@ func TestAppendRecords_MixedBatchRejectedAtomically(t *testing.T) {
 	}
 	if got := f.snapshot(); len(got) != 0 {
 		t.Fatalf("no request should have been made, got records %+v", got)
+	}
+}
+
+func TestSetRecords_MultipleAValues(t *testing.T) {
+	p, f := newFakeProvider(t)
+	recs := []libdns.Record{
+		libdns.RR{Name: "host", Type: "A", TTL: 120 * time.Second, Data: "192.0.2.1"},
+		libdns.RR{Name: "host", Type: "A", TTL: 120 * time.Second, Data: "192.0.2.2"},
+	}
+	if _, err := p.SetRecords(context.Background(), "example.com.", recs); err != nil {
+		t.Fatalf("SetRecords: %v", err)
+	}
+	got := f.snapshot()
+	if len(got) != 1 || got[0].Type != "A" || len(got[0].Content) != 2 {
+		t.Fatalf("unexpected state: %+v", got)
+	}
+}
+
+func TestAppendRecords_MergesMultipleAValues(t *testing.T) {
+	p, f := newFakeProvider(t, record{
+		Name: "host", Type: "A", TTL: 120, Content: value{"192.0.2.1"},
+	})
+	recs := []libdns.Record{
+		libdns.RR{Name: "host", Type: "A", TTL: 300 * time.Second, Data: "192.0.2.2"},
+		libdns.RR{Name: "host", Type: "A", TTL: 300 * time.Second, Data: "192.0.2.3"},
+	}
+	if _, err := p.AppendRecords(context.Background(), "example.com.", recs); err != nil {
+		t.Fatalf("AppendRecords: %v", err)
+	}
+	got := f.snapshot()
+	if len(got) != 1 || len(got[0].Content) != 3 {
+		t.Fatalf("unexpected state: %+v", got)
+	}
+	if got[0].TTL != 120 {
+		t.Errorf("TTL = %d, want existing TTL 120", got[0].TTL)
+	}
+}
+
+func TestDeleteRecords_RemovesOnlyGivenValue(t *testing.T) {
+	p, f := newFakeProvider(t, record{
+		Name: "host", Type: "A", TTL: 120, Content: value{"192.0.2.1", "192.0.2.2"},
+	})
+	deleted, err := p.DeleteRecords(context.Background(), "example.com.", []libdns.Record{
+		libdns.RR{Name: "host", Type: "A", Data: "192.0.2.1"},
+	})
+	if err != nil {
+		t.Fatalf("DeleteRecords: %v", err)
+	}
+	if len(deleted) != 1 {
+		t.Errorf("deleted %d records, want 1", len(deleted))
+	}
+	got := f.snapshot()
+	if len(got) != 1 || len(got[0].Content) != 1 || got[0].Content[0] != "192.0.2.2" {
+		t.Fatalf("unexpected state: %+v", got)
+	}
+	if got[0].TTL != 120 {
+		t.Errorf("TTL = %d, want 120", got[0].TTL)
+	}
+}
+
+func TestDeleteRecords_MissingValueIsNoop(t *testing.T) {
+	p, f := newFakeProvider(t, record{
+		Name: "host", Type: "A", TTL: 120, Content: value{"192.0.2.1"},
+	})
+	deleted, err := p.DeleteRecords(context.Background(), "example.com.", []libdns.Record{
+		libdns.RR{Name: "host", Type: "A", Data: "192.0.2.99"},
+	})
+	if err != nil {
+		t.Fatalf("DeleteRecords should ignore a missing value: %v", err)
+	}
+	if len(deleted) != 0 {
+		t.Errorf("deleted %d records, want 0", len(deleted))
+	}
+	got := f.snapshot()
+	if len(got) != 1 || len(got[0].Content) != 1 {
+		t.Fatalf("state should be unchanged: %+v", got)
+	}
+}
+
+func TestDeleteRecords_EmptyDataRemovesRecord(t *testing.T) {
+	p, f := newFakeProvider(t, record{
+		Name: "host", Type: "A", TTL: 120, Content: value{"192.0.2.1", "192.0.2.2"},
+	})
+	if _, err := p.DeleteRecords(context.Background(), "example.com.", []libdns.Record{
+		libdns.RR{Name: "host", Type: "A"},
+	}); err != nil {
+		t.Fatalf("DeleteRecords: %v", err)
+	}
+	if got := f.snapshot(); len(got) != 0 {
+		t.Fatalf("record should be removed, got %+v", got)
+	}
+}
+
+func TestDeleteRecords_CNAMEIgnoresData(t *testing.T) {
+	p, f := newFakeProvider(t, record{
+		Name: "host", Type: "CNAME", TTL: 120, Content: value{"a.example.net."},
+	})
+	if _, err := p.DeleteRecords(context.Background(), "example.com.", []libdns.Record{
+		libdns.RR{Name: "host", Type: "CNAME", Data: "b.example.net."},
+	}); err != nil {
+		t.Fatalf("DeleteRecords: %v", err)
+	}
+	if got := f.snapshot(); len(got) != 0 {
+		t.Fatalf("CNAME should be removed regardless of data, got %+v", got)
+	}
+}
+
+func TestAPIErrorIncludesServerMessage(t *testing.T) {
+	err := newAPIError(http.StatusBadRequest, []byte(`{"error":"name host.example.com is invalid"}`))
+	if got, want := err.Error(), "servercow: HTTP 400: name host.example.com is invalid"; got != want {
+		t.Errorf("error = %q, want %q", got, want)
 	}
 }
 

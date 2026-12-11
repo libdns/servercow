@@ -25,7 +25,9 @@ A, AAAA, CNAME, TXT, MX, CAA, TLSA, SRV, SSHFP, SMIMEA, HTTPS, SVCB
 
 ## Notes
 
-- `AppendRecords` for multi-value types (TXT, CAA, TLSA, HTTPS, SVCB) performs a read-modify-write to preserve existing values. For single-value types, it behaves like `SetRecords` because the Servercow API stores only one value set per (name, type) pair.
-- All other types, including SRV, SSHFP and SMIMEA, are single-value: the Servercow API stores only one content value per (name, type) pair. `SetRecords` and `AppendRecords` both return an error when more than one value is supplied for such a pair instead of letting the API reject the request.
-- The Servercow API currently restricts the owner names and content it accepts for some types: owner names containing `_` are rejected for SRV, SSHFP, SMIMEA and CAA, and SRV content is only accepted with the target `.` (a real target name is rejected). Conventional SRV records such as `_sip._tcp` therefore cannot currently be created through the API.
+- All supported types except CNAME accept multiple content values under one (name, type) key. `AppendRecords` performs a read-modify-write to preserve existing values; `SetRecords` replaces the whole set.
+- CNAME is limited to one value per (name, type) pair. `SetRecords` and `AppendRecords` return an error when more than one CNAME value is supplied for one pair.
+- `DeleteRecords` removes exactly the given value from a multi-value record and leaves the other values and their TTL untouched; values that are already absent are ignored. For CNAME, or when a record carries no data, the whole (name, type) record is removed.
+- The API validates owner names per type: names containing `_` are rejected for A, AAAA, MX, CAA and SSHFP, while TXT, CNAME, TLSA, SRV, SMIMEA, HTTPS and SVCB names may contain underscores (e.g. `_25._tcp` or `_sip._tcp`).
+- TTL defaults to 120 seconds and must be between 1 and 604800.
 - Zone listing is not supported (no API endpoint).

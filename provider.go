@@ -9,28 +9,26 @@
 // Supported record types are A, AAAA, CNAME, TXT, MX, CAA, TLSA, SRV, SSHFP,
 // SMIMEA, HTTPS and SVCB.
 //
-// The API stores multiple content values under one (name, type) key only for
-// TXT, CAA, TLSA, HTTPS and SVCB. For all other types, including SRV, SSHFP and
-// SMIMEA, only a single value is stored per (name, type) pair; SetRecords and
-// AppendRecords return an error if more than one value is supplied for such a
-// pair.
+// The Servercow API accepts multiple content values (a JSON array) under one
+// (name, type) key for every supported type except CNAME, which can only have
+// one value. SetRecords and AppendRecords return an error if more than one
+// value is supplied for CNAME.
 //
-// Note on AppendRecords: For multi-value record types (TXT, CAA, TLSA, HTTPS,
-// SVCB), this method performs a read-modify-write to preserve existing values.
-// For single-value types it behaves identically to SetRecords because the
-// Servercow API stores only one value set per (name, type) pair and does not
-// distinguish between create and update.
+// Note on AppendRecords: it performs a read-modify-write to preserve existing
+// values for every type except CNAME, where it behaves identically to
+// SetRecords because the Servercow API stores only one value per (name, type)
+// pair and does not distinguish between create and update.
 //
-// Servercow's current API restricts the owner names and content it accepts for
-// some types: owner names containing "_" are rejected for SRV, SSHFP, SMIMEA
-// and CAA, and SRV content is only accepted with the target "." (a real target
-// name is rejected). Conventional SRV records such as _sip._tcp therefore
-// cannot currently be created through the API.
+// The API validates owner names per type: names containing "_" are rejected
+// for A, AAAA, MX, CAA and SSHFP, while TXT, CNAME, TLSA, SRV, SMIMEA, HTTPS
+// and SVCB names may contain underscores (e.g. _25._tcp or _sip._tcp).
 package servercow
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -63,15 +61,11 @@ func (p *Provider) getClient() *client {
 	return p.cached
 }
 
-// multiValueTypes lists the Servercow record types that accept multiple content
-// values under a single (name, type) key. All other supported types (A, AAAA,
-// CNAME, MX, SRV, SSHFP, SMIMEA) are single-value.
-var multiValueTypes = map[string]bool{
-	"TXT":   true,
-	"CAA":   true,
-	"TLSA":  true,
-	"SVCB":  true,
-	"HTTPS": true,
+// singleValueTypes lists the record types that store only one content value per
+// (name, type) pair. The Servercow API accepts arrays for every other supported
+// type; CNAME is the only single-value type.
+var singleValueTypes = map[string]bool{
+	"CNAME": true,
 }
 
 // GetRecords returns all DNS records for the given zone.
@@ -92,17 +86,16 @@ func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record
 	return result, nil
 }
 
-// AppendRecords adds records to the zone. For multi-value types (TXT, CAA,
-// TLSA, HTTPS, SVCB) it reads existing values first and merges the new ones
-// to avoid overwriting. For single-value types it behaves like SetRecords.
+// AppendRecords adds records to the zone. It reads existing values first and
+// merges the new ones, except for CNAME where it behaves like SetRecords.
 //
-// When merging into an existing multi-value record, the TTL of the existing
-// record is preserved (the caller-supplied TTL is ignored). This is intentional:
-// the Servercow API stores one TTL per (name, type) pair, and changing it while
+// When merging into an existing record, the TTL of the existing record is
+// preserved (the caller-supplied TTL is ignored). This is intentional: the
+// Servercow API stores one TTL per (name, type) pair, and changing it while
 // appending a value would be a surprising side effect.
 func (p *Provider) AppendRecords(ctx context.Context, zone string, recs []libdns.Record) ([]libdns.Record, error) {
 	// Reject multiple values for a single-value type before issuing any request:
-	// the API would otherwise overwrite all but the last value.
+	// the API stores only one CNAME value, so later ones would silently win.
 	if err := checkSingleValueDuplicates("AppendRecords", zone, recs); err != nil {
 		return nil, err
 	}
@@ -127,7 +120,7 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, recs []libdns
 			TTL:  int(rr.TTL.Seconds()),
 		}
 
-		if multiValueTypes[typ] {
+		if !singleValueTypes[typ] {
 			// merge: keep existing values and add new one; preserve existing TTL
 			existingRec := findRecord(existing, name, typ)
 			if existingRec != nil {
@@ -144,7 +137,7 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, recs []libdns
 		if err := c.createUpdateRecord(ctx, bareZone, toPost); err != nil {
 			return nil, fmt.Errorf("servercow: AppendRecords %s %s: %w", rr.Type, rr.Name, err)
 		}
-		if multiValueTypes[typ] {
+		if !singleValueTypes[typ] {
 			// Keep the in-memory view current so later records in this batch
 			// merge with the values appended above instead of overwriting them.
 			if existingRec := findRecord(existing, name, typ); existingRec != nil {
@@ -161,14 +154,12 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, recs []libdns
 // SetRecords sets records in the zone, creating or replacing as needed.
 // For a given (name, type) pair, any previous content is fully replaced.
 //
-// Only multi-value types may carry more than one value for the same (name,
-// type) pair. For single-value types the Servercow API stores a single content
-// value, so SetRecords returns an error if multiple values are supplied for one
-// pair instead of letting the API fail with an opaque HTTP 500 response.
+// Only CNAME is limited to one value for a given (name, type) pair. SetRecords
+// returns an error if multiple CNAME values are supplied for one pair instead
+// of letting the API reject the request.
 func (p *Provider) SetRecords(ctx context.Context, zone string, recs []libdns.Record) ([]libdns.Record, error) {
 	// Reject multiple values for a single-value type before issuing any request:
-	// the Servercow API stores only one content value per (name, type) pair for
-	// these types and answers with HTTP 500 when it receives an array.
+	// the API stores only one CNAME value and would reject an array.
 	if err := checkSingleValueDuplicates("SetRecords", zone, recs); err != nil {
 		return nil, err
 	}
@@ -215,19 +206,15 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, recs []libdns.Re
 }
 
 // DeleteRecords removes records from the zone.
-// For multi-value types (TXT, CAA, TLSA, SVCB, HTTPS) it reads existing values once and removes
-// only the matching ones; if all values are removed it issues a full DELETE.
-// For single-value types it issues a DELETE directly.
+//
+// The Servercow API can delete individual values of a multi-value record, so
+// the provider deletes exactly the given value and leaves the other values and
+// their TTL untouched. Values that are already absent are ignored (the API
+// answers HTTP 404). For CNAME, or when a record carries no data, the whole
+// (name, type) record is removed, which is idempotent.
 func (p *Provider) DeleteRecords(ctx context.Context, zone string, recs []libdns.Record) ([]libdns.Record, error) {
 	c := p.getClient()
 	bareZone := strings.TrimSuffix(zone, ".")
-
-	// Pre-fetch all records once for multi-value read-modify-write operations,
-	// consistent with AppendRecords. Avoids N GET requests for N multi-value deletes.
-	existingRecords, err := c.getRecords(ctx, bareZone)
-	if err != nil {
-		return nil, fmt.Errorf("servercow: DeleteRecords get existing %s: %w", zone, err)
-	}
 
 	var deleted []libdns.Record
 	for _, rec := range recs {
@@ -235,37 +222,18 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, recs []libdns
 		name := toServercowName(rr.Name, zone)
 		typ := strings.ToUpper(rr.Type)
 
-		if multiValueTypes[typ] {
-			// Read-modify-write: remove only the matching value.
-			existingRec := findRecord(existingRecords, name, typ)
-			if existingRec == nil {
-				// nothing to delete
-				continue
-			}
-
-			remaining := removeValue(existingRec.Content, rr.Data)
-
-			if len(remaining) == 0 {
-				// delete the whole record
-				if err := c.deleteRecord(ctx, bareZone, record{Name: name, Type: typ}); err != nil {
-					return nil, fmt.Errorf("servercow: DeleteRecords %s %s: %w", rr.Type, name, err)
-				}
-			} else {
-				// update with remaining values
-				toPost := record{
-					Name:    existingRec.Name,
-					Type:    existingRec.Type,
-					TTL:     existingRec.TTL,
-					Content: remaining,
-				}
-				if err := c.createUpdateRecord(ctx, bareZone, toPost); err != nil {
-					return nil, fmt.Errorf("servercow: DeleteRecords update %s %s: %w", rr.Type, name, err)
-				}
-				// Update the in-memory view so subsequent deletes in this batch see the right state.
-				existingRec.Content = remaining
+		if singleValueTypes[typ] || rr.Data == "" {
+			if err := c.deleteRecord(ctx, bareZone, record{Name: name, Type: typ}); err != nil {
+				return nil, fmt.Errorf("servercow: DeleteRecords %s %s: %w", rr.Type, name, err)
 			}
 		} else {
-			if err := c.deleteRecord(ctx, bareZone, record{Name: name, Type: typ}); err != nil {
+			err := c.deleteRecord(ctx, bareZone, record{Name: name, Type: typ, Content: value{rr.Data}})
+			var apiErr *apiError
+			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+				// The value is already gone; deletion is idempotent.
+				continue
+			}
+			if err != nil {
 				return nil, fmt.Errorf("servercow: DeleteRecords %s %s: %w", rr.Type, name, err)
 			}
 		}
@@ -304,7 +272,7 @@ func checkSingleValueDuplicates(method, zone string, recs []libdns.Record) error
 		counts[k]++
 	}
 	for _, k := range order {
-		if !multiValueTypes[k.typ] && counts[k] > 1 {
+		if singleValueTypes[k.typ] && counts[k] > 1 {
 			return fmt.Errorf("servercow: %s %s %s: type supports only one value per name and type (got %d)", method, k.typ, toLibdnsName(k.name), counts[k])
 		}
 	}
@@ -378,17 +346,6 @@ func containsValue(v value, s string) bool {
 		}
 	}
 	return false
-}
-
-// removeValue returns a new value slice with all occurrences of s removed.
-func removeValue(v value, s string) value {
-	var result value
-	for _, item := range v {
-		if item != s {
-			result = append(result, item)
-		}
-	}
-	return result
 }
 
 // Interface guards — compile-time checks that Provider implements the libdns interfaces.
